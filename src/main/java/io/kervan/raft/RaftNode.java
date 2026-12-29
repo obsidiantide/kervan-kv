@@ -1,9 +1,13 @@
 package io.kervan.raft;
 
+import io.kervan.kv.Command;
+import io.kervan.kv.StateMachine;
+import io.kervan.raft.storage.LogEntry;
 import io.kervan.raft.storage.PersistentState;
 import io.kervan.raft.storage.RaftLog;
 import java.util.List;
 import java.util.Objects;
+import java.util.OptionalLong;
 import java.util.Random;
 
 /**
@@ -18,6 +22,7 @@ public final class RaftNode {
     private final List<String> peers;
     private final PersistentState state;
     private final RaftLog log;
+    private final StateMachine stateMachine;
     private final Transport transport;
     private final Scheduler scheduler;
     private final RaftConfig config;
@@ -26,11 +31,14 @@ public final class RaftNode {
     private Role role = Role.FOLLOWER;
     private String leaderId;
     private VoteTally tally;
+    private Replicator replicator;
     private Scheduler.Cancellable heartbeats;
+    private long commitIndex;
     private boolean running;
 
     public RaftNode(String id, List<String> cluster, PersistentState state, RaftLog log,
-            Transport transport, Scheduler scheduler, Random random, RaftConfig config) {
+            StateMachine stateMachine, Transport transport, Scheduler scheduler, Random random,
+            RaftConfig config) {
         if (!cluster.contains(id)) {
             throw new IllegalArgumentException(id + " is not a member of " + cluster);
         }
@@ -38,6 +46,7 @@ public final class RaftNode {
         this.peers = cluster.stream().filter(member -> !member.equals(id)).toList();
         this.state = Objects.requireNonNull(state);
         this.log = Objects.requireNonNull(log);
+        this.stateMachine = Objects.requireNonNull(stateMachine);
         this.transport = Objects.requireNonNull(transport);
         this.scheduler = Objects.requireNonNull(scheduler);
         this.config = Objects.requireNonNull(config);
@@ -67,11 +76,25 @@ public final class RaftNode {
         switch (message) {
             case Message.RequestVote request -> onRequestVote(request);
             case Message.VoteReply reply -> onVoteReply(reply);
-            case Message.Heartbeat heartbeat -> onHeartbeat(heartbeat);
-            case Message.HeartbeatReply ignored -> {
-                // Carries only a term, which was handled above.
-            }
+            case Message.AppendEntries request -> onAppendEntries(request);
+            case Message.AppendEntriesReply reply -> onAppendEntriesReply(reply);
         }
+    }
+
+    /**
+     * Appends a command to the leader's log and starts replicating it. Returns the
+     * index it was given, or empty if this node is not the leader. The command is
+     * not committed yet: it may still be lost if this leader is replaced first.
+     */
+    public OptionalLong propose(Command command) {
+        if (!running || role != Role.LEADER) {
+            return OptionalLong.empty();
+        }
+        long index = log.lastIndex() + 1;
+        log.append(List.of(new LogEntry(state.currentTerm(), index, command)));
+        advanceCommitIndex();
+        replicator.sendAll(commitIndex);
+        return OptionalLong.of(index);
     }
 
     private void startElection() {
@@ -121,16 +144,85 @@ public final class RaftNode {
         }
     }
 
-    private void onHeartbeat(Message.Heartbeat heartbeat) {
+    private void onAppendEntries(Message.AppendEntries request) {
         long term = state.currentTerm();
-        if (heartbeat.term() == term) {
-            // A candidate that hears from the leader of its own term gives up (5.2).
-            role = Role.FOLLOWER;
-            tally = null;
-            leaderId = heartbeat.from();
-            electionTimer.reset();
+        if (request.term() < term) {
+            transport.send(request.from(), Message.AppendEntriesReply.rejected(term, id, 0));
+            return;
         }
-        transport.send(heartbeat.from(), new Message.HeartbeatReply(term, id));
+        // A candidate that hears from the leader of its own term gives up (5.2).
+        role = Role.FOLLOWER;
+        tally = null;
+        leaderId = request.from();
+        electionTimer.reset();
+
+        long prev = request.prevLogIndex();
+        if (prev > log.lastIndex()) {
+            transport.send(request.from(), Message.AppendEntriesReply.rejected(term, id, log.lastIndex() + 1));
+            return;
+        }
+        if (log.termAt(prev) != request.prevLogTerm()) {
+            transport.send(request.from(), Message.AppendEntriesReply.rejected(term, id, firstIndexOfTermAt(prev)));
+            return;
+        }
+        log.merge(request.entries(), commitIndex);
+        long lastNew = prev + request.entries().size();
+        commitIndex = Math.max(commitIndex, Math.min(request.leaderCommit(), lastNew));
+        applyCommitted();
+        transport.send(request.from(), Message.AppendEntriesReply.accepted(term, id, lastNew));
+    }
+
+    /**
+     * The first index of the run of entries that share the term at {@code index}.
+     * Committed entries match the leader, so the search stops above the commit index.
+     */
+    private long firstIndexOfTermAt(long index) {
+        long term = log.termAt(index);
+        long first = index;
+        while (first - 1 > commitIndex && log.termAt(first - 1) == term) {
+            first--;
+        }
+        return first;
+    }
+
+    private void onAppendEntriesReply(Message.AppendEntriesReply reply) {
+        if (role != Role.LEADER || reply.term() != state.currentTerm()) {
+            return;
+        }
+        boolean sendMore = replicator.onReply(reply);
+        if (reply.success()) {
+            advanceCommitIndex();
+        }
+        if (sendMore) {
+            replicator.send(reply.from(), commitIndex);
+        }
+    }
+
+    /**
+     * Commits the highest index stored on a majority, but only if that entry is from
+     * the current term (5.4.2). An older entry on a majority can still be overwritten
+     * by a leader that never saw it (Figure 8); it becomes committed indirectly once
+     * an entry of the current term after it is.
+     */
+    private void advanceCommitIndex() {
+        long majority = replicator.majorityMatchIndex();
+        if (majority > commitIndex && log.termAt(majority) == state.currentTerm()) {
+            commitIndex = majority;
+            applyCommitted();
+        }
+    }
+
+    /**
+     * Feeds newly committed entries to the state machine in log order. Every node
+     * applies the same entries in the same order, so every replica reaches the same
+     * state (State Machine Safety, 5.4.3). The state machine is volatile like the
+     * commit index: after a restart it is rebuilt by applying the log from the start.
+     */
+    private void applyCommitted() {
+        while (stateMachine.lastApplied() < commitIndex) {
+            long index = stateMachine.lastApplied() + 1;
+            stateMachine.apply(index, log.get(index).command());
+        }
     }
 
     private void becomeLeader() {
@@ -138,14 +230,13 @@ public final class RaftNode {
         leaderId = id;
         tally = null;
         electionTimer.stop();
+        replicator = new Replicator(id, state.currentTerm(), peers, log, transport);
         sendHeartbeats();
     }
 
+    /** Every heartbeat is a full AppendEntries, so it also retries anything lost on the way. */
     private void sendHeartbeats() {
-        var heartbeat = new Message.Heartbeat(state.currentTerm(), id);
-        for (String peer : peers) {
-            transport.send(peer, heartbeat);
-        }
+        replicator.sendAll(commitIndex);
         heartbeats = scheduler.schedule(config.heartbeatInterval(), this::sendHeartbeats);
     }
 
@@ -159,6 +250,7 @@ public final class RaftNode {
         role = Role.FOLLOWER;
         leaderId = null;
         tally = null;
+        replicator = null;
     }
 
     private void stopHeartbeats() {
@@ -183,6 +275,19 @@ public final class RaftNode {
     /** The leader this node currently follows, itself if it leads, or null if unknown. */
     public String leaderId() {
         return leaderId;
+    }
+
+    /**
+     * Highest log index known to be committed. Volatile state: it starts at 0 after a
+     * restart. Entries up to it have been applied to the state machine.
+     */
+    public long commitIndex() {
+        return commitIndex;
+    }
+
+    /** The leader's replication progress, for tests. Null unless this node leads. */
+    Replicator replicator() {
+        return replicator;
     }
 
     public boolean isRunning() {

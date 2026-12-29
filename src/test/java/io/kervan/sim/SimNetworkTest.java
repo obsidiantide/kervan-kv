@@ -33,7 +33,7 @@ class SimNetworkTest {
         }
 
         void send(String from, String to, long term) {
-            network.transport(from).send(to, new Message.Heartbeat(term, from));
+            network.transport(from).send(to, new Message.VoteReply(term, from, false));
         }
     }
 
