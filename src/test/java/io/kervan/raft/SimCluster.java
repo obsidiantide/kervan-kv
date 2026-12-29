@@ -3,6 +3,7 @@ package io.kervan.raft;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import io.kervan.kv.Command;
+import io.kervan.kv.KvStateMachine;
 import io.kervan.raft.storage.LogEntry;
 import io.kervan.raft.storage.MemoryLog;
 import io.kervan.raft.storage.MemoryPersistentState;
@@ -26,8 +27,10 @@ import java.util.Random;
  *   <li>Election Safety: at most one leader per term;</li>
  *   <li>committed entries agree: no two nodes ever report different entries at a
  *       committed index, which is what State Machine Safety rests on;</li>
- *   <li>Leader Completeness: a leader of a later term holds every committed entry.</li>
+ *   <li>Leader Completeness: a leader of a later term holds every committed entry;</li>
+ *   <li>every replica has applied exactly its committed prefix.</li>
  * </ul>
+ * {@link #checkStateMachines()} adds State Machine Safety on demand.
  */
 final class SimCluster {
 
@@ -38,6 +41,7 @@ final class SimCluster {
     private final Map<String, RaftNode> nodes = new LinkedHashMap<>();
     private final Map<String, PersistentState> states = new HashMap<>();
     private final Map<String, RaftLog> logs = new HashMap<>();
+    private final Map<String, KvStateMachine> stateMachines = new HashMap<>();
     private final Map<Long, String> leaderOfTerm = new HashMap<>();
     private final Map<Long, LogEntry> committed = new HashMap<>();
     /** For each committed index, the lowest term in which some node was seen to know it was committed. */
@@ -67,8 +71,10 @@ final class SimCluster {
     }
 
     private void boot(String id) {
-        var node = new RaftNode(id, ids, states.get(id), logs.get(id), network.transport(id),
-                sim, new Random(sim.random().nextLong()), config);
+        // The state machine is volatile: a restarted process rebuilds it from the log.
+        stateMachines.put(id, new KvStateMachine());
+        var node = new RaftNode(id, ids, states.get(id), logs.get(id), stateMachines.get(id),
+                network.transport(id), sim, new Random(sim.random().nextLong()), config);
         nodes.put(id, node);
         checkedUpTo.put(id, 0L);
         network.register(id, node::receive);
@@ -152,6 +158,10 @@ final class SimCluster {
                 committedBy.merge(i, node.currentTerm(), Math::min);
             }
             checkedUpTo.put(node.id(), node.commitIndex());
+            if (stateMachines.get(node.id()).lastApplied() != node.commitIndex()) {
+                fail(node.id() + " applied " + stateMachines.get(node.id()).lastApplied() + " of "
+                        + node.commitIndex() + " committed entries at t=" + sim.now());
+            }
         }
         for (RaftNode leader : leaders()) {
             RaftLog log = logs.get(leader.id());
@@ -163,6 +173,32 @@ final class SimCluster {
                 }
             });
         }
+    }
+
+    /**
+     * State Machine Safety: compares every running replica with a fresh state machine
+     * fed the committed entries in order. Too slow to run after every event.
+     */
+    void checkStateMachines() {
+        // A leader commits inside propose(), which is not a simulated event.
+        checkCommittedEntries();
+        for (RaftNode node : nodes.values()) {
+            if (!node.isRunning()) {
+                continue;
+            }
+            KvStateMachine replica = stateMachines.get(node.id());
+            var reference = new KvStateMachine();
+            for (long i = 1; i <= node.commitIndex(); i++) {
+                reference.apply(i, committed.get(i).command());
+            }
+            if (!reference.contents().equals(replica.contents())) {
+                fail(node.id() + " diverged from the committed log after " + node.commitIndex() + " entries");
+            }
+        }
+    }
+
+    KvStateMachine stateMachine(String id) {
+        return stateMachines.get(id);
     }
 
     /** Proposes to the newest leader, if there is one. */

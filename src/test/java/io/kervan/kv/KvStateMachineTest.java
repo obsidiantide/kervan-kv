@@ -78,4 +78,13 @@ class KvStateMachineTest {
             case Command.Delete delete -> Result.of(map.remove(delete.key()));
         };
     }
+
+    @Test
+    void contentsIsASnapshot() {
+        sm.apply(1, new Command.Put("a", "1"));
+        Map<String, String> before = sm.contents();
+        sm.apply(2, new Command.Put("b", "2"));
+        assertEquals(Map.of("a", "1"), before);
+        assertEquals(Map.of("a", "1", "b", "2"), sm.contents());
+    }
 }

@@ -28,6 +28,11 @@ public final class KvStateMachine implements StateMachine {
         return lastApplied;
     }
 
+    /** A copy of every key and value, for comparing replicas. */
+    public Map<String, String> contents() {
+        return Map.copyOf(data);
+    }
+
     public int size() {
         return data.size();
     }

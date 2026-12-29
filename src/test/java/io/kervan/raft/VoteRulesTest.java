@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
 import io.kervan.kv.Command;
+import io.kervan.kv.KvStateMachine;
 import io.kervan.raft.storage.LogEntry;
 import io.kervan.raft.storage.MemoryLog;
 import io.kervan.raft.storage.MemoryPersistentState;
@@ -33,7 +34,7 @@ class VoteRulesTest {
     }
 
     private RaftNode newNode() {
-        return new RaftNode("n1", List.of("n1", "n2", "n3"), state, log,
+        return new RaftNode("n1", List.of("n1", "n2", "n3"), state, log, new KvStateMachine(),
                 (to, message) -> sent.add(new Sent(to, message)), sim, new Random(1), RaftConfig.DEFAULT);
     }
 

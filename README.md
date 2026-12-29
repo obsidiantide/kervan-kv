@@ -55,7 +55,9 @@ cluster take a few milliseconds of real time.
 every simulated event: Election Safety (it remembers the leader of each term and
 fails as soon as a second node leads the same term), that no two nodes ever
 report different entries at a committed index, and Leader Completeness (a leader
-of a later term holds every committed entry). The chaos tests run five nodes
+of a later term holds every committed entry). At the end of a run it replays the
+committed log into a fresh state machine and compares it with every replica,
+which is State Machine Safety. The chaos tests run five nodes
 through random partitions, node isolation, crashes and restarts with 20% message
 loss; the replication variant keeps proposing to every node that thinks it
 leads, so stale leaders on the minority side of a partition fill their logs with
@@ -70,10 +72,22 @@ same leader:
 | 0%           | 188 ms | 286 ms | 415 ms | 0.9% of runs              |
 | 20%          | 237 ms | 663 ms | 895 ms | 16.5% of runs             |
 
+Time from `propose` on the leader until it counts the entry as committed, over
+1000 seeds with 20 entries each (five nodes, same timeouts and delays):
+
+| message loss | median | p99   | max    |
+|--------------|--------|-------|--------|
+| 0%           | 10 ms  | 16 ms | 19 ms  |
+| 20%          | 12 ms  | 61 ms | 150 ms |
+
+Without loss a commit takes one round trip to the fastest two followers. With
+loss, a request that goes missing is resent by the next heartbeat, 50 ms later,
+which is where the tail comes from.
+
 ## Limitations
 
-- Committed entries are not applied to the state machine yet; that is the next
-  step, followed by the client API.
+- There is no client API yet: commands enter through `RaftNode.propose`, and
+  nothing reports their results back. The HTTP API is the next step.
 - After an election, entries from earlier terms wait for the new leader's first
   own entry before they commit; the start-of-term no-op (section 8) comes with
   the client API.

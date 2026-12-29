@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.kervan.kv.Command;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Map;
 import java.util.Set;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -34,7 +35,9 @@ class ReplicationTest {
         assertTrue(cluster.sim.runUntil(() -> cluster.allCommitted(20), 1_000));
         for (String id : cluster.ids) {
             assertEquals(20, cluster.log(id).lastIndex(), id);
+            assertEquals(20, cluster.stateMachine(id).size(), id);
         }
+        cluster.checkStateMachines();
     }
 
     @Test
@@ -52,6 +55,23 @@ class ReplicationTest {
         cluster.restart(follower);
         assertTrue(cluster.sim.runUntil(() -> cluster.allCommitted(count), 1_000));
         assertEquals(count, cluster.log(follower).lastIndex());
+        cluster.checkStateMachines();
+    }
+
+    @Test
+    void restartedNodeRebuildsItsStateFromTheLog() {
+        var cluster = electedCluster(3, 21);
+        for (int i = 1; i <= 30; i++) {
+            cluster.propose(i % 3 == 0 ? new Command.Delete("k" + (i - 1)) : put(i));
+        }
+        assertTrue(cluster.sim.runUntil(() -> cluster.allCommitted(30), 1_000));
+        var before = cluster.stateMachine("n2").contents();
+        cluster.crash("n2");
+        cluster.restart("n2");
+        assertEquals(0, cluster.stateMachine("n2").lastApplied());
+        assertTrue(cluster.sim.runUntil(() -> cluster.stateMachine("n2").lastApplied() == 30, 1_000));
+        assertEquals(before, cluster.stateMachine("n2").contents());
+        assertEquals(10, before.size(), "20 keys written, 10 of them deleted");
     }
 
     @Test
@@ -78,6 +98,8 @@ class ReplicationTest {
         assertTrue(cluster.sim.runUntil(() -> cluster.allCommitted(3), 2_000));
         assertEquals(3, cluster.log(old.id()).lastIndex(), "the stale suffix was truncated");
         assertEquals(put(3), cluster.log(old.id()).get(3).command());
+        assertEquals(Map.of("k1", "v1", "k2", "v2", "k3", "v3"),
+                cluster.stateMachine(old.id()).contents());
     }
 
     @Test
@@ -143,6 +165,7 @@ class ReplicationTest {
         long last = cluster.propose(put(++proposed)).orElseThrow();
         assertTrue(cluster.sim.runUntil(() -> cluster.allCommitted(last), 5_000), "cluster did not converge");
         assertTrue(cluster.committedEntries().size() >= last);
+        cluster.checkStateMachines();
         assertTrue(last > 50, "too few entries reached the log to mean anything: " + last);
     }
 }

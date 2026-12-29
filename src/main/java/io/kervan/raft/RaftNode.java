@@ -1,6 +1,7 @@
 package io.kervan.raft;
 
 import io.kervan.kv.Command;
+import io.kervan.kv.StateMachine;
 import io.kervan.raft.storage.LogEntry;
 import io.kervan.raft.storage.PersistentState;
 import io.kervan.raft.storage.RaftLog;
@@ -21,6 +22,7 @@ public final class RaftNode {
     private final List<String> peers;
     private final PersistentState state;
     private final RaftLog log;
+    private final StateMachine stateMachine;
     private final Transport transport;
     private final Scheduler scheduler;
     private final RaftConfig config;
@@ -35,7 +37,8 @@ public final class RaftNode {
     private boolean running;
 
     public RaftNode(String id, List<String> cluster, PersistentState state, RaftLog log,
-            Transport transport, Scheduler scheduler, Random random, RaftConfig config) {
+            StateMachine stateMachine, Transport transport, Scheduler scheduler, Random random,
+            RaftConfig config) {
         if (!cluster.contains(id)) {
             throw new IllegalArgumentException(id + " is not a member of " + cluster);
         }
@@ -43,6 +46,7 @@ public final class RaftNode {
         this.peers = cluster.stream().filter(member -> !member.equals(id)).toList();
         this.state = Objects.requireNonNull(state);
         this.log = Objects.requireNonNull(log);
+        this.stateMachine = Objects.requireNonNull(stateMachine);
         this.transport = Objects.requireNonNull(transport);
         this.scheduler = Objects.requireNonNull(scheduler);
         this.config = Objects.requireNonNull(config);
@@ -164,6 +168,7 @@ public final class RaftNode {
         log.merge(request.entries(), commitIndex);
         long lastNew = prev + request.entries().size();
         commitIndex = Math.max(commitIndex, Math.min(request.leaderCommit(), lastNew));
+        applyCommitted();
         transport.send(request.from(), Message.AppendEntriesReply.accepted(term, id, lastNew));
     }
 
@@ -203,6 +208,20 @@ public final class RaftNode {
         long majority = replicator.majorityMatchIndex();
         if (majority > commitIndex && log.termAt(majority) == state.currentTerm()) {
             commitIndex = majority;
+            applyCommitted();
+        }
+    }
+
+    /**
+     * Feeds newly committed entries to the state machine in log order. Every node
+     * applies the same entries in the same order, so every replica reaches the same
+     * state (State Machine Safety, 5.4.3). The state machine is volatile like the
+     * commit index: after a restart it is rebuilt by applying the log from the start.
+     */
+    private void applyCommitted() {
+        while (stateMachine.lastApplied() < commitIndex) {
+            long index = stateMachine.lastApplied() + 1;
+            stateMachine.apply(index, log.get(index).command());
         }
     }
 
@@ -258,7 +277,10 @@ public final class RaftNode {
         return leaderId;
     }
 
-    /** Highest log index known to be committed. Volatile state: it starts at 0 after a restart. */
+    /**
+     * Highest log index known to be committed. Volatile state: it starts at 0 after a
+     * restart. Entries up to it have been applied to the state machine.
+     */
     public long commitIndex() {
         return commitIndex;
     }

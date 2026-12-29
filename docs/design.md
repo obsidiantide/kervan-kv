@@ -155,3 +155,21 @@ client API, which also needs it for reads.
 Followers learn the commit index from `leaderCommit` on the next AppendEntries.
 The commit index is volatile and starts at 0 after a restart; a restarted node
 learns it again from the leader.
+
+## Applying committed entries (5.3, 5.4.3)
+
+When a node's commit index moves, `RaftNode` passes the newly committed entries
+to the `StateMachine` in log order, before it handles the next event. Applying
+happens on every node, leader and followers alike; a follower that holds entries
+past its commit index does not apply them, because they may still be replaced.
+
+State Machine Safety follows from the properties above: committed entries never
+change and are the same on every node, and each node applies them in index
+order, so every replica that has applied index `i` is in the same state.
+`KvStateMachine` checks that indexes arrive without gaps, which turns a mistake
+here into an exception instead of two quietly different replicas.
+
+The state machine lives in memory and is rebuilt after a restart: the commit
+index starts at 0, the leader's next AppendEntries brings it forward, and the
+node replays its log from index 1. That replay grows with the log, which is what
+snapshots (section 7) will cut short.

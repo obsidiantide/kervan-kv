@@ -4,12 +4,14 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 
 import io.kervan.kv.Command;
+import io.kervan.kv.KvStateMachine;
 import io.kervan.raft.storage.LogEntry;
 import io.kervan.raft.storage.MemoryLog;
 import io.kervan.raft.storage.MemoryPersistentState;
 import io.kervan.sim.Simulation;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -20,13 +22,14 @@ class AppendRulesTest {
     private final Simulation sim = new Simulation(1);
     private final MemoryPersistentState state = new MemoryPersistentState();
     private final MemoryLog log = new MemoryLog();
+    private final KvStateMachine stateMachine = new KvStateMachine();
     private final List<Message> sent = new ArrayList<>();
     private RaftNode node;
 
     @BeforeEach
     void setUp() {
         state.save(3, null);
-        node = new RaftNode("n1", List.of("n1", "n2", "n3"), state, log,
+        node = new RaftNode("n1", List.of("n1", "n2", "n3"), state, log, stateMachine,
                 (to, message) -> sent.add(message), sim, new Random(1), RaftConfig.DEFAULT);
         node.start();
     }
@@ -131,5 +134,14 @@ class AppendRulesTest {
         }
         assertEquals(Role.FOLLOWER, node.role());
         assertEquals(3, node.currentTerm());
+    }
+
+    @Test
+    void appliesCommittedEntriesOnly() {
+        append(0, 0, entries(3, 1, 4), 2);
+        assertEquals(2, stateMachine.lastApplied());
+        assertEquals(Map.of("k1", "t3", "k2", "t3"), stateMachine.contents());
+        append(4, 3, List.of(), 4);
+        assertEquals(4, stateMachine.lastApplied());
     }
 }

@@ -3,6 +3,7 @@ package io.kervan.raft;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import io.kervan.kv.Command;
+import io.kervan.kv.KvStateMachine;
 import io.kervan.raft.storage.LogEntry;
 import io.kervan.raft.storage.MemoryLog;
 import io.kervan.raft.storage.MemoryPersistentState;
@@ -23,7 +24,7 @@ class LeaderRulesTest {
     private final MemoryPersistentState state = new MemoryPersistentState();
     private final MemoryLog log = new MemoryLog();
     private final List<Sent> sent = new ArrayList<>();
-    private final RaftNode node = new RaftNode("n1", List.of("n1", "n2", "n3"), state, log,
+    private final RaftNode node = new RaftNode("n1", List.of("n1", "n2", "n3"), state, log, new KvStateMachine(),
             (to, message) -> sent.add(new Sent(to, message)), sim, new Random(1), RaftConfig.DEFAULT);
 
     private static Command put(String key) {
@@ -134,7 +135,7 @@ class LeaderRulesTest {
 
     @Test
     void singleNodeCommitsImmediately() {
-        var solo = new RaftNode("n1", List.of("n1"), state, log, (to, message) -> { }, sim,
+        var solo = new RaftNode("n1", List.of("n1"), state, log, new KvStateMachine(), (to, message) -> { }, sim,
                 new Random(1), RaftConfig.DEFAULT);
         solo.start();
         sim.runFor(RaftConfig.DEFAULT.electionTimeoutMax());
