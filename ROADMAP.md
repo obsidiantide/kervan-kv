@@ -2,7 +2,7 @@
 
 - [x] Maven skeleton, CI on JDK 21
 - [x] In-memory state machine: PUT, GET, DELETE
-- [ ] Raft log and persistent state (currentTerm, votedFor) on disk
+- [x] Raft log and persistent state (currentTerm, votedFor) on disk
 - [ ] Leader election with randomized timeouts over a simulated network
       (drop, delay, partition; deterministic with a seed)
 - [ ] Log replication and commit index
