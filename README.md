@@ -23,10 +23,14 @@ mvn -B verify
 ## Layout
 
 ```
-src/main/java/io/kervan/   production code
-src/test/java/io/kervan/   tests (JUnit 5)
-docs/                      design notes
+io.kervan.kv     commands, their binary encoding, the key-value state machine
 ```
+
+The state machine is a plain `HashMap` behind `StateMachine.apply(index, command)`.
+It insists on receiving log indexes in order with no gaps: a replica that skips or
+replays an entry is a bug in the layer above, and failing loudly is cheaper than
+debugging two replicas that quietly diverged. PUT and DELETE return the previous
+value, which costs nothing here and lets clients check what their write did.
 
 ## License
 
