@@ -1,0 +1,127 @@
+package io.kervan.raft;
+
+import static org.junit.jupiter.api.Assertions.fail;
+
+import io.kervan.raft.storage.MemoryLog;
+import io.kervan.raft.storage.MemoryPersistentState;
+import io.kervan.raft.storage.PersistentState;
+import io.kervan.raft.storage.RaftLog;
+import io.kervan.sim.SimNetwork;
+import io.kervan.sim.Simulation;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Random;
+
+/**
+ * A cluster of in-memory nodes on a simulated network. After every simulated
+ * event it checks Election Safety: at most one leader per term, over the whole run.
+ */
+final class SimCluster {
+
+    final Simulation sim;
+    final SimNetwork network;
+    final List<String> ids;
+    private final RaftConfig config;
+    private final Map<String, RaftNode> nodes = new LinkedHashMap<>();
+    private final Map<String, PersistentState> states = new HashMap<>();
+    private final Map<String, RaftLog> logs = new HashMap<>();
+    private final Map<Long, String> leaderOfTerm = new HashMap<>();
+
+    SimCluster(int size, long seed) {
+        this(size, seed, RaftConfig.DEFAULT);
+    }
+
+    SimCluster(int size, long seed, RaftConfig config) {
+        this.sim = new Simulation(seed);
+        this.network = new SimNetwork(sim);
+        this.config = config;
+        var names = new ArrayList<String>();
+        for (int i = 1; i <= size; i++) {
+            names.add("n" + i);
+        }
+        this.ids = List.copyOf(names);
+        for (String id : ids) {
+            states.put(id, new MemoryPersistentState());
+            logs.put(id, new MemoryLog());
+            boot(id);
+        }
+        sim.afterEach(this::checkElectionSafety);
+    }
+
+    private void boot(String id) {
+        var node = new RaftNode(id, ids, states.get(id), logs.get(id), network.transport(id),
+                sim, new Random(sim.random().nextLong()), config);
+        nodes.put(id, node);
+        network.register(id, node::receive);
+        node.start();
+    }
+
+    RaftNode node(String id) {
+        return nodes.get(id);
+    }
+
+    RaftLog log(String id) {
+        return logs.get(id);
+    }
+
+    /** Kills the process: timers stop, in-flight messages to it are lost, storage survives. */
+    void crash(String id) {
+        nodes.get(id).stop();
+        network.unregister(id);
+    }
+
+    /** Starts a fresh process on the surviving storage. */
+    void restart(String id) {
+        boot(id);
+    }
+
+    List<RaftNode> leaders() {
+        return nodes.values().stream()
+                .filter(n -> n.isRunning() && n.role() == Role.LEADER)
+                .toList();
+    }
+
+    /** The leader with the highest term among running nodes, if any. */
+    Optional<RaftNode> newestLeader() {
+        return leaders().stream().max((a, b) -> Long.compare(a.currentTerm(), b.currentTerm()));
+    }
+
+    /**
+     * True once a leader exists that every running node it can reach agrees on, and
+     * no other running node claims leadership in the same or a higher term.
+     */
+    boolean hasStableLeader() {
+        var leader = newestLeader();
+        if (leader.isEmpty()) {
+            return false;
+        }
+        for (RaftNode node : nodes.values()) {
+            if (!node.isRunning() || !network.connected(node.id(), leader.get().id())) {
+                continue;
+            }
+            if (!leader.get().id().equals(node.leaderId())
+                    || node.currentTerm() != leader.get().currentTerm()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void checkElectionSafety() {
+        for (RaftNode leader : leaders()) {
+            String previous = leaderOfTerm.putIfAbsent(leader.currentTerm(), leader.id());
+            if (previous != null && !previous.equals(leader.id())) {
+                fail("two leaders in term " + leader.currentTerm() + ": " + previous + " and "
+                        + leader.id() + " at t=" + sim.now());
+            }
+        }
+    }
+
+    int termsWithLeader() {
+        return leaderOfTerm.size();
+    }
+}

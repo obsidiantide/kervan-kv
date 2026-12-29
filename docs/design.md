@@ -34,3 +34,42 @@ which snapshots (section 7) will fix by discarding the compacted prefix.
 Index 0 is a virtual entry with term 0, so the consistency check of the very first
 AppendEntries needs no special case. Terms inside the log never decrease; the log
 refuses an append that breaks this, since it can only come from a bug.
+
+## Terms (5.1)
+
+Every message carries the sender's term. `RaftNode.receive` compares it first:
+a higher term means this node is behind, so it stores the new term with no vote
+and becomes a follower, whatever role it had. Only then is the message itself
+handled. A message from a lower term is answered with the current term and
+otherwise ignored, which is how a stale leader or candidate learns it is stale.
+
+## Leader election (5.2)
+
+A follower that hears nothing from a leader for its election timeout becomes a
+candidate: it increments its term, votes for itself (persisted before any
+RequestVote goes out), and asks every peer for a vote. `ElectionTimer` draws each
+timeout uniformly from `[electionTimeoutMin, electionTimeoutMax)`, 150-300 ms by
+default. The spread is what makes split votes rare.
+
+A node grants a vote when the request is for its current term, it has not voted
+for someone else in that term, and the candidate's log is at least as up to date
+as its own (5.4.1, below). Granting a vote resets the election timer; refusing
+one does not, so a node with a stale log cannot hold back the rest of the cluster.
+
+`VoteTally` counts distinct voters, including the candidate itself. With a
+majority the candidate becomes leader and sends heartbeats right away, then every
+`heartbeatInterval`. A candidate that receives a heartbeat from a leader of its
+own term gives up and follows it. Votes from earlier terms are ignored, because a
+reply only counts if its term matches the candidate's current term.
+
+A single-node cluster is a majority of itself and becomes leader on its first
+timeout without sending anything.
+
+## Election restriction (5.4.1)
+
+A voter compares the last entry of its log with the candidate's. The log whose
+last entry has the higher term is more up to date; if the terms are equal, the
+longer log is. This guarantees that the winner holds every committed entry,
+because a committed entry is on a majority and the winner needs a majority too.
+The check is in `RaftNode.candidateLogIsUpToDate`; it only becomes visible once
+the log carries entries, but it is enforced from the start.

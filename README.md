@@ -24,7 +24,9 @@ mvn -B verify
 
 ```
 io.kervan.kv              commands, their binary encoding, the key-value state machine
+io.kervan.raft            RaftNode, messages, election timer, vote counting
 io.kervan.raft.storage    Raft log and persistent term/vote, in memory and on disk
+io.kervan.sim             discrete event simulation and an unreliable simulated network
 ```
 
 The state machine is a plain `HashMap` behind `StateMachine.apply(index, command)`.
@@ -38,6 +40,37 @@ interface, and both run the same contract tests. Simulations use the in-memory
 ones; a simulated crash keeps the object and drops everything else, which is the
 same thing a real crash does to a synced file. How the files survive crashes is
 described in [docs/design.md](docs/design.md).
+
+## Simulation
+
+`RaftNode` never reads the clock, starts a thread or opens a socket. It gets a
+`Scheduler` for timers and a `Transport` for messages, and reacts to one event at
+a time. The tests plug in `Simulation`, a discrete event loop with a virtual
+clock, and `SimNetwork`, which drops, delays, reorders and partitions messages.
+All randomness, including each node's election timeouts, comes from one seed, so
+any failing test can be replayed exactly; ten simulated seconds of a five-node
+cluster take a few milliseconds of real time.
+
+`SimCluster` (in the tests) checks Election Safety after every simulated event:
+it remembers the leader of each term and fails as soon as a second node leads
+the same term. The chaos test runs five nodes through random partitions, node
+isolation, crashes and restarts with 20% message loss.
+
+Measured over 1000 seeds, five nodes, default timeouts (150-300 ms election,
+50 ms heartbeat), 1-10 ms network delay, time until every node follows the
+same leader:
+
+| message loss | median | p99    | max    | needed more than one term |
+|--------------|--------|--------|--------|---------------------------|
+| 0%           | 188 ms | 286 ms | 415 ms | 0.9% of runs              |
+| 20%          | 237 ms | 663 ms | 895 ms | 16.5% of runs             |
+
+## Limitations
+
+- Leaders only send heartbeats so far; log replication is the next step.
+- No leader leases: an isolated leader keeps believing it leads until it hears a
+  higher term. That is safe because it will not be able to commit anything.
+- Cluster membership is fixed at startup.
 
 ## License
 
