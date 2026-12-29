@@ -24,7 +24,7 @@ mvn -B verify
 
 ```
 io.kervan.kv              commands, their binary encoding, the key-value state machine
-io.kervan.raft            RaftNode, messages, election timer, vote counting
+io.kervan.raft            RaftNode, messages, election timer, vote counting, replication
 io.kervan.raft.storage    Raft log and persistent term/vote, in memory and on disk
 io.kervan.sim             discrete event simulation and an unreliable simulated network
 ```
@@ -51,10 +51,15 @@ All randomness, including each node's election timeouts, comes from one seed, so
 any failing test can be replayed exactly; ten simulated seconds of a five-node
 cluster take a few milliseconds of real time.
 
-`SimCluster` (in the tests) checks Election Safety after every simulated event:
-it remembers the leader of each term and fails as soon as a second node leads
-the same term. The chaos test runs five nodes through random partitions, node
-isolation, crashes and restarts with 20% message loss.
+`SimCluster` (in the tests) checks three of the paper's safety properties after
+every simulated event: Election Safety (it remembers the leader of each term and
+fails as soon as a second node leads the same term), that no two nodes ever
+report different entries at a committed index, and Leader Completeness (a leader
+of a later term holds every committed entry). The chaos tests run five nodes
+through random partitions, node isolation, crashes and restarts with 20% message
+loss; the replication variant keeps proposing to every node that thinks it
+leads, so stale leaders on the minority side of a partition fill their logs with
+entries that must later be thrown away.
 
 Measured over 1000 seeds, five nodes, default timeouts (150-300 ms election,
 50 ms heartbeat), 1-10 ms network delay, time until every node follows the
@@ -67,8 +72,11 @@ same leader:
 
 ## Limitations
 
-- Followers check and merge AppendEntries, but leaders do not send entries yet;
-  replication from the leader and commitment are the next step.
+- Committed entries are not applied to the state machine yet; that is the next
+  step, followed by the client API.
+- After an election, entries from earlier terms wait for the new leader's first
+  own entry before they commit; the start-of-term no-op (section 8) comes with
+  the client API.
 - No leader leases: an isolated leader keeps believing it leads until it hears a
   higher term. That is safe because it will not be able to commit anything.
 - Cluster membership is fixed at startup.

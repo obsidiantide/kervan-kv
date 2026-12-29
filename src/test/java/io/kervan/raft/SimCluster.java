@@ -2,6 +2,8 @@ package io.kervan.raft;
 
 import static org.junit.jupiter.api.Assertions.fail;
 
+import io.kervan.kv.Command;
+import io.kervan.raft.storage.LogEntry;
 import io.kervan.raft.storage.MemoryLog;
 import io.kervan.raft.storage.MemoryPersistentState;
 import io.kervan.raft.storage.PersistentState;
@@ -14,11 +16,18 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Random;
 
 /**
  * A cluster of in-memory nodes on a simulated network. After every simulated
- * event it checks Election Safety: at most one leader per term, over the whole run.
+ * event it checks, over the whole run:
+ * <ul>
+ *   <li>Election Safety: at most one leader per term;</li>
+ *   <li>committed entries agree: no two nodes ever report different entries at a
+ *       committed index, which is what State Machine Safety rests on;</li>
+ *   <li>Leader Completeness: a leader of a later term holds every committed entry.</li>
+ * </ul>
  */
 final class SimCluster {
 
@@ -30,6 +39,10 @@ final class SimCluster {
     private final Map<String, PersistentState> states = new HashMap<>();
     private final Map<String, RaftLog> logs = new HashMap<>();
     private final Map<Long, String> leaderOfTerm = new HashMap<>();
+    private final Map<Long, LogEntry> committed = new HashMap<>();
+    /** For each committed index, the lowest term in which some node was seen to know it was committed. */
+    private final Map<Long, Long> committedBy = new HashMap<>();
+    private final Map<String, Long> checkedUpTo = new HashMap<>();
 
     SimCluster(int size, long seed) {
         this(size, seed, RaftConfig.DEFAULT);
@@ -50,12 +63,14 @@ final class SimCluster {
             boot(id);
         }
         sim.afterEach(this::checkElectionSafety);
+        sim.afterEach(this::checkCommittedEntries);
     }
 
     private void boot(String id) {
         var node = new RaftNode(id, ids, states.get(id), logs.get(id), network.transport(id),
                 sim, new Random(sim.random().nextLong()), config);
         nodes.put(id, node);
+        checkedUpTo.put(id, 0L);
         network.register(id, node::receive);
         node.start();
     }
@@ -119,6 +134,60 @@ final class SimCluster {
                         + leader.id() + " at t=" + sim.now());
             }
         }
+    }
+
+    private void checkCommittedEntries() {
+        for (RaftNode node : nodes.values()) {
+            if (!node.isRunning()) {
+                continue;
+            }
+            RaftLog log = logs.get(node.id());
+            for (long i = checkedUpTo.get(node.id()) + 1; i <= node.commitIndex(); i++) {
+                LogEntry entry = log.get(i);
+                LogEntry previous = committed.putIfAbsent(i, entry);
+                if (previous != null && !previous.equals(entry)) {
+                    fail("index " + i + " committed as " + previous + " but " + node.id() + " has "
+                            + entry + " at t=" + sim.now());
+                }
+                committedBy.merge(i, node.currentTerm(), Math::min);
+            }
+            checkedUpTo.put(node.id(), node.commitIndex());
+        }
+        for (RaftNode leader : leaders()) {
+            RaftLog log = logs.get(leader.id());
+            committedBy.forEach((index, term) -> {
+                if (leader.currentTerm() > term
+                        && (index > log.lastIndex() || !log.get(index).equals(committed.get(index)))) {
+                    fail("leader " + leader.id() + " of term " + leader.currentTerm()
+                            + " lacks committed index " + index + " at t=" + sim.now());
+                }
+            });
+        }
+    }
+
+    /** Proposes to the newest leader, if there is one. */
+    OptionalLong propose(Command command) {
+        return newestLeader().map(leader -> leader.propose(command)).orElse(OptionalLong.empty());
+    }
+
+    /** Highest index known committed by any running node. */
+    long maxCommitIndex() {
+        return nodes.values().stream().filter(RaftNode::isRunning)
+                .mapToLong(RaftNode::commitIndex).max().orElse(0);
+    }
+
+    /** True when every running node has committed through {@code index}. Agreement is checked after every event. */
+    boolean allCommitted(long index) {
+        for (RaftNode node : nodes.values()) {
+            if (node.isRunning() && node.commitIndex() < index) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    Map<Long, LogEntry> committedEntries() {
+        return committed;
     }
 
     int termsWithLeader() {

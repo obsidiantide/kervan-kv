@@ -105,3 +105,53 @@ the term at `prevLogIndex` differs, it is the first index of that term in the
 follower's log: every entry of a conflicting term will be replaced anyway, so the
 leader can skip the whole term in one round trip instead of backing up one entry
 per request. This is the optimization sketched at the end of 5.3.
+
+## Replication on the leader (5.3)
+
+`Replicator` holds the leader's two numbers per follower from Figure 2:
+`nextIndex`, the next entry to send, and `matchIndex`, the highest entry known to
+be on that follower. It is created when a node wins an election and dropped when
+it steps down, so its state never leaks into another term. Every `nextIndex`
+starts just past the leader's last entry, and every `matchIndex` at 0.
+
+`RaftNode.propose` appends the command to the leader's own log (durably, before
+anyone else sees it) and sends every follower an AppendEntries with whatever lies
+between its `nextIndex` and the end of the log, at most `MAX_BATCH` (64) entries.
+Heartbeats are the same message, so a lost request is retried within one
+heartbeat interval without separate retry timers.
+
+A successful reply raises `matchIndex` and moves `nextIndex` past it; if the
+follower is still behind, the next batch goes out at once. A rejection moves
+`nextIndex` back to the follower's `conflictIndex` and retries at once. Replies
+can be duplicated or arrive out of order, so `matchIndex` only grows, `nextIndex`
+never falls to or below it, and a rejection that points at or past the current
+`nextIndex` answers an older request and is ignored.
+
+The leader sends from `nextIndex` and does not advance it until a reply comes
+back. Several requests in flight may therefore carry the same entries; followers
+merge them idempotently. Pipelining would save that bandwidth at the cost of
+more state, and has not been needed so far.
+
+## Commitment (5.3, 5.4.2)
+
+An entry is committed once the leader that created it has stored it on a
+majority. `Replicator.majorityMatchIndex` sorts the `matchIndex` values together
+with the leader's own last index and takes the median: that index is on at least
+`n / 2 + 1` servers. Committing an entry commits every entry before it.
+
+The leader only moves its commit index to such an index if the entry there is
+from its current term. Figure 8 of the paper shows why counting replicas is not
+enough for older entries: an entry from term 2 can sit on a majority and still
+be overwritten by a leader of term 3 that never saw it, because that leader can
+win votes from servers whose last term is 3. Once an entry of the current term is
+on a majority, any future leader must have it (5.4.1), and with it every entry
+before it, so older entries become committed indirectly.
+
+A consequence: after an election, entries left over from earlier terms are not
+committed until the new leader commits something of its own. Section 8 has the
+leader append a no-op at the start of its term to do that; it comes with the
+client API, which also needs it for reads.
+
+Followers learn the commit index from `leaderCommit` on the next AppendEntries.
+The commit index is volatile and starts at 0 after a restart; a restarted node
+learns it again from the leader.

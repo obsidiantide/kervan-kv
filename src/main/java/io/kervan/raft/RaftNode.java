@@ -1,9 +1,12 @@
 package io.kervan.raft;
 
+import io.kervan.kv.Command;
+import io.kervan.raft.storage.LogEntry;
 import io.kervan.raft.storage.PersistentState;
 import io.kervan.raft.storage.RaftLog;
 import java.util.List;
 import java.util.Objects;
+import java.util.OptionalLong;
 import java.util.Random;
 
 /**
@@ -26,6 +29,7 @@ public final class RaftNode {
     private Role role = Role.FOLLOWER;
     private String leaderId;
     private VoteTally tally;
+    private Replicator replicator;
     private Scheduler.Cancellable heartbeats;
     private long commitIndex;
     private boolean running;
@@ -69,10 +73,24 @@ public final class RaftNode {
             case Message.RequestVote request -> onRequestVote(request);
             case Message.VoteReply reply -> onVoteReply(reply);
             case Message.AppendEntries request -> onAppendEntries(request);
-            case Message.AppendEntriesReply ignored -> {
-                // Only the term matters until the leader tracks its followers.
-            }
+            case Message.AppendEntriesReply reply -> onAppendEntriesReply(reply);
         }
+    }
+
+    /**
+     * Appends a command to the leader's log and starts replicating it. Returns the
+     * index it was given, or empty if this node is not the leader. The command is
+     * not committed yet: it may still be lost if this leader is replaced first.
+     */
+    public OptionalLong propose(Command command) {
+        if (!running || role != Role.LEADER) {
+            return OptionalLong.empty();
+        }
+        long index = log.lastIndex() + 1;
+        log.append(List.of(new LogEntry(state.currentTerm(), index, command)));
+        advanceCommitIndex();
+        replicator.sendAll(commitIndex);
+        return OptionalLong.of(index);
     }
 
     private void startElection() {
@@ -162,20 +180,44 @@ public final class RaftNode {
         return first;
     }
 
+    private void onAppendEntriesReply(Message.AppendEntriesReply reply) {
+        if (role != Role.LEADER || reply.term() != state.currentTerm()) {
+            return;
+        }
+        boolean sendMore = replicator.onReply(reply);
+        if (reply.success()) {
+            advanceCommitIndex();
+        }
+        if (sendMore) {
+            replicator.send(reply.from(), commitIndex);
+        }
+    }
+
+    /**
+     * Commits the highest index stored on a majority, but only if that entry is from
+     * the current term (5.4.2). An older entry on a majority can still be overwritten
+     * by a leader that never saw it (Figure 8); it becomes committed indirectly once
+     * an entry of the current term after it is.
+     */
+    private void advanceCommitIndex() {
+        long majority = replicator.majorityMatchIndex();
+        if (majority > commitIndex && log.termAt(majority) == state.currentTerm()) {
+            commitIndex = majority;
+        }
+    }
+
     private void becomeLeader() {
         role = Role.LEADER;
         leaderId = id;
         tally = null;
         electionTimer.stop();
+        replicator = new Replicator(id, state.currentTerm(), peers, log, transport);
         sendHeartbeats();
     }
 
+    /** Every heartbeat is a full AppendEntries, so it also retries anything lost on the way. */
     private void sendHeartbeats() {
-        var heartbeat = new Message.AppendEntries(state.currentTerm(), id, log.lastIndex(), log.lastTerm(),
-                List.of(), commitIndex);
-        for (String peer : peers) {
-            transport.send(peer, heartbeat);
-        }
+        replicator.sendAll(commitIndex);
         heartbeats = scheduler.schedule(config.heartbeatInterval(), this::sendHeartbeats);
     }
 
@@ -189,6 +231,7 @@ public final class RaftNode {
         role = Role.FOLLOWER;
         leaderId = null;
         tally = null;
+        replicator = null;
     }
 
     private void stopHeartbeats() {
@@ -218,6 +261,11 @@ public final class RaftNode {
     /** Highest log index known to be committed. Volatile state: it starts at 0 after a restart. */
     public long commitIndex() {
         return commitIndex;
+    }
+
+    /** The leader's replication progress, for tests. Null unless this node leads. */
+    Replicator replicator() {
+        return replicator;
     }
 
     public boolean isRunning() {
