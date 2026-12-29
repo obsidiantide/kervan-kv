@@ -67,7 +67,8 @@ same leader:
 
 ## Limitations
 
-- Leaders only send heartbeats so far; log replication is the next step.
+- Followers check and merge AppendEntries, but leaders do not send entries yet;
+  replication from the leader and commitment are the next step.
 - No leader leases: an isolated leader keeps believing it leads until it hears a
   higher term. That is safe because it will not be able to commit anything.
 - Cluster membership is fixed at startup.

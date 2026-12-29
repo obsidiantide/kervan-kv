@@ -113,4 +113,42 @@ abstract class RaftLogContract {
         log.append(entries(4, 1, 1));
         assertEquals(4, log.lastTerm());
     }
+
+    @Test
+    void mergeKeepsMatchingEntriesAndAppendsTheRest() {
+        log.append(entries(1, 1, 3));
+        log.merge(entries(1, 2, 5), 0);
+        assertEquals(entries(1, 1, 5), log.slice(1, 10));
+    }
+
+    @Test
+    void mergeReplacesFromFirstConflict() {
+        log.append(entries(1, 1, 5));
+        log.merge(entries(2, 3, 4), 2);
+        assertEquals(4, log.lastIndex());
+        assertEquals(entries(1, 1, 2), log.slice(1, 2));
+        assertEquals(entries(2, 3, 4), log.slice(3, 10));
+    }
+
+    @Test
+    void mergeOfAShorterPrefixRemovesNothing() {
+        log.append(entries(1, 1, 5));
+        log.merge(entries(1, 1, 2), 0);
+        log.merge(List.of(), 0);
+        assertEquals(5, log.lastIndex());
+    }
+
+    @Test
+    void mergeRefusesToReplaceCommittedEntries() {
+        log.append(entries(1, 1, 3));
+        assertThrows(IllegalStateException.class, () -> log.merge(entries(2, 3, 3), 3));
+        assertEquals(entries(1, 1, 3), log.slice(1, 10));
+    }
+
+    @Test
+    void mergeWithAGapThrows() {
+        log.append(entries(1, 1, 2));
+        assertThrows(IllegalArgumentException.class, () -> log.merge(entries(1, 4, 5), 0));
+        assertEquals(2, log.lastIndex());
+    }
 }

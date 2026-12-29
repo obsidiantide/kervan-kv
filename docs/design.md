@@ -73,3 +73,35 @@ longer log is. This guarantees that the winner holds every committed entry,
 because a committed entry is on a majority and the winner needs a majority too.
 The check is in `RaftNode.candidateLogIsUpToDate`; it only becomes visible once
 the log carries entries, but it is enforced from the start.
+
+## AppendEntries on the follower (5.3)
+
+A leader sends `AppendEntries` with the index and term of the entry just before
+the new ones (`prevLogIndex`, `prevLogTerm`), the entries, and its commit index.
+An empty request is the heartbeat; it runs the same checks.
+
+The follower rejects the request if its log has no entry at `prevLogIndex` with
+`prevLogTerm`. This is the consistency check behind the Log Matching Property:
+if two logs share an entry with the same index and term, they are identical up
+to it, so a follower that accepts a request knows its prefix equals the leader's.
+
+If the check passes, `RaftLog.merge` adds the entries. Entries already present
+with the same term are left alone; at the first entry whose term differs, the
+follower's entry and everything after it are removed. A suffix that does not
+conflict is never removed, because requests can arrive out of order: a delayed
+request carrying entries 1-2 must not erase entries 3-4 that a later request
+already wrote. `merge` refuses outright to remove a committed entry, since that
+would mean the Leader Completeness Property is broken somewhere.
+
+The reply on success carries `matchIndex = prevLogIndex + entries.size()`, the
+last index the leader has actually vouched for; a follower with a longer log does
+not report its extra entries, which may well be stale. The follower's commit
+index becomes `min(leaderCommit, matchIndex)`, and never goes down, because the
+leader's commit index only covers entries it has checked.
+
+On rejection the follower suggests where the leader should retry
+(`conflictIndex`). If its log is too short, that is its last index plus one. If
+the term at `prevLogIndex` differs, it is the first index of that term in the
+follower's log: every entry of a conflicting term will be replaced anyway, so the
+leader can skip the whole term in one round trip instead of backing up one entry
+per request. This is the optimization sketched at the end of 5.3.

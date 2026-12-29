@@ -27,6 +27,7 @@ public final class RaftNode {
     private String leaderId;
     private VoteTally tally;
     private Scheduler.Cancellable heartbeats;
+    private long commitIndex;
     private boolean running;
 
     public RaftNode(String id, List<String> cluster, PersistentState state, RaftLog log,
@@ -67,9 +68,9 @@ public final class RaftNode {
         switch (message) {
             case Message.RequestVote request -> onRequestVote(request);
             case Message.VoteReply reply -> onVoteReply(reply);
-            case Message.Heartbeat heartbeat -> onHeartbeat(heartbeat);
-            case Message.HeartbeatReply ignored -> {
-                // Carries only a term, which was handled above.
+            case Message.AppendEntries request -> onAppendEntries(request);
+            case Message.AppendEntriesReply ignored -> {
+                // Only the term matters until the leader tracks its followers.
             }
         }
     }
@@ -121,16 +122,44 @@ public final class RaftNode {
         }
     }
 
-    private void onHeartbeat(Message.Heartbeat heartbeat) {
+    private void onAppendEntries(Message.AppendEntries request) {
         long term = state.currentTerm();
-        if (heartbeat.term() == term) {
-            // A candidate that hears from the leader of its own term gives up (5.2).
-            role = Role.FOLLOWER;
-            tally = null;
-            leaderId = heartbeat.from();
-            electionTimer.reset();
+        if (request.term() < term) {
+            transport.send(request.from(), Message.AppendEntriesReply.rejected(term, id, 0));
+            return;
         }
-        transport.send(heartbeat.from(), new Message.HeartbeatReply(term, id));
+        // A candidate that hears from the leader of its own term gives up (5.2).
+        role = Role.FOLLOWER;
+        tally = null;
+        leaderId = request.from();
+        electionTimer.reset();
+
+        long prev = request.prevLogIndex();
+        if (prev > log.lastIndex()) {
+            transport.send(request.from(), Message.AppendEntriesReply.rejected(term, id, log.lastIndex() + 1));
+            return;
+        }
+        if (log.termAt(prev) != request.prevLogTerm()) {
+            transport.send(request.from(), Message.AppendEntriesReply.rejected(term, id, firstIndexOfTermAt(prev)));
+            return;
+        }
+        log.merge(request.entries(), commitIndex);
+        long lastNew = prev + request.entries().size();
+        commitIndex = Math.max(commitIndex, Math.min(request.leaderCommit(), lastNew));
+        transport.send(request.from(), Message.AppendEntriesReply.accepted(term, id, lastNew));
+    }
+
+    /**
+     * The first index of the run of entries that share the term at {@code index}.
+     * Committed entries match the leader, so the search stops above the commit index.
+     */
+    private long firstIndexOfTermAt(long index) {
+        long term = log.termAt(index);
+        long first = index;
+        while (first - 1 > commitIndex && log.termAt(first - 1) == term) {
+            first--;
+        }
+        return first;
     }
 
     private void becomeLeader() {
@@ -142,7 +171,8 @@ public final class RaftNode {
     }
 
     private void sendHeartbeats() {
-        var heartbeat = new Message.Heartbeat(state.currentTerm(), id);
+        var heartbeat = new Message.AppendEntries(state.currentTerm(), id, log.lastIndex(), log.lastTerm(),
+                List.of(), commitIndex);
         for (String peer : peers) {
             transport.send(peer, heartbeat);
         }
@@ -183,6 +213,11 @@ public final class RaftNode {
     /** The leader this node currently follows, itself if it leads, or null if unknown. */
     public String leaderId() {
         return leaderId;
+    }
+
+    /** Highest log index known to be committed. Volatile state: it starts at 0 after a restart. */
+    public long commitIndex() {
+        return commitIndex;
     }
 
     public boolean isRunning() {

@@ -117,7 +117,7 @@ class VoteRulesTest {
         assertEquals(Role.CANDIDATE, node.role());
         node.receive(new Message.VoteReply(1, "n2", true));
         assertEquals(Role.LEADER, node.role());
-        assertEquals(new Sent("n3", new Message.Heartbeat(1, "n1")), sent.getLast());
+        assertEquals(new Sent("n3", new Message.AppendEntries(1, "n1", 0, 0, List.of(), 0)), sent.getLast());
     }
 
     @Test
@@ -132,17 +132,17 @@ class VoteRulesTest {
     @Test
     void candidateYieldsToLeaderOfSameTerm() {
         sim.runFor(RaftConfig.DEFAULT.electionTimeoutMax());
-        node.receive(new Message.Heartbeat(1, "n3"));
+        node.receive(new Message.AppendEntries(1, "n3", 0, 0, List.of(), 0));
         assertEquals(Role.FOLLOWER, node.role());
         assertEquals("n3", node.leaderId());
         assertEquals(1, node.currentTerm());
     }
 
     @Test
-    void staleHeartbeatIsAnsweredWithCurrentTerm() {
+    void staleLeaderIsAnsweredWithCurrentTerm() {
         state.save(6, null);
-        node.receive(new Message.Heartbeat(5, "n2"));
-        assertEquals(new Sent("n2", new Message.HeartbeatReply(6, "n1")), sent.getLast());
+        node.receive(new Message.AppendEntries(5, "n2", 0, 0, List.of(), 0));
+        assertEquals(new Sent("n2", Message.AppendEntriesReply.rejected(6, "n1", 0)), sent.getLast());
         assertNull(node.leaderId());
     }
 
@@ -151,7 +151,7 @@ class VoteRulesTest {
         sim.runFor(RaftConfig.DEFAULT.electionTimeoutMax());
         node.receive(new Message.VoteReply(1, "n3", true));
         assertEquals(Role.LEADER, node.role());
-        node.receive(new Message.HeartbeatReply(2, "n2"));
+        node.receive(Message.AppendEntriesReply.rejected(2, "n2", 0));
         assertEquals(Role.FOLLOWER, node.role());
         assertEquals(2, node.currentTerm());
         int before = sent.size();
